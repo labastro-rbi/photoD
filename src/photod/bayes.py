@@ -395,7 +395,12 @@ def starPosterior(
         logPrior + logDust - 0.5 * _chi2GridMin(c + extra, S, Acomb, Ar1d, jnp.sum(allowed) - 1)
     )
     u = logPrior + logDust - 0.5 * (c + extra) - logPeak
-    post = jnp.exp(u[:, None] - 0.5 * S[:, None] * (Ar1d - Acomb[:, None]) ** 2) * allowed
+    # The cells above the A_r limit are left out before the exponential, not multiplied by zero after it: the
+    # peak is taken over the allowed cells only, so for a star whose colours want much more extinction than
+    # the dust map allows, the posterior above the limit exceeds what float32 can hold, and inf times zero is
+    # a NaN that takes every statistic of the star with it (178 unflagged rows of the DP2 run were empty).
+    logPost = u[:, None] - 0.5 * S[:, None] * (Ar1d - Acomb[:, None]) ** 2
+    post = jnp.exp(jnp.where(allowed, logPost, -jnp.inf))
 
     # sums over the short trailing axes as products with vectors of ones: several times faster on CPUs
     ones = partial(jnp.ones, dtype=post.dtype)

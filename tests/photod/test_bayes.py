@@ -195,6 +195,28 @@ def test_posteriors_match_estimates():
         assert_allclose(results.margpostMr[k].sum(axis=1) * params.dMr, 1, rtol=1e-5)
 
 
+def test_a_star_redder_than_its_dust_map_allows_still_gets_an_answer():
+    """Colours that want extinction far above the A_r limit of the dust map: the limit holds and the
+    answer is finite.
+
+    Above the limit the posterior is larger than at its peak inside it, by more than float32 can hold when
+    the colours ask for several magnitudes more, and an overflow there times the zero of the prior is NaN in
+    every statistic of the star (178 rows of the DP2 run, unflagged).
+    """
+    locus = make_locus(True)
+    params = make_params(locus, True)
+    stars = make_stars(locus, n=3)
+    C = lt.extcoeff()
+    stars["ArMap"] = 0.05
+    for c in COLORS:
+        stars[c] += 6.0 * (C[c[0]] - C[c[1]])
+        stars[c + "Err"] = 0.01
+    priorGrid = np.ones((getBayesConstants()["rmagNsteps"], len(locus)))
+    estimates, _ = makeBayesEstimates3d(stars, priorGrid, params)
+    assert np.isfinite(estimates.drop(columns="objectId", errors="ignore").to_numpy(float)).all()
+    assert (estimates["Ar_quantile_hi"] <= 1.3 * 0.05 + 0.1 + params.dAr).all()
+
+
 def test_empty_partition():
     """An empty partition gives an empty frame with the output columns."""
     locus = make_locus()
@@ -260,7 +282,8 @@ def test_the_locus_rows_have_to_be_the_grid_they_claim():
 
 
 def test_an_uneven_locus_axis_is_warned_about_and_still_fitted():
-    """A missing grid value gives its neighbours the wrong prior weight, which is worth a warning, not a refusal."""
+    """A missing grid value gives its neighbours the wrong prior weight, which is worth a warning, not a
+    refusal."""
     locus = make_locus(True)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
