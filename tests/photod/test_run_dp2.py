@@ -7,6 +7,7 @@ the pool is watched through a stand-in and the fit itself is covered by the test
 
 import importlib.util
 import json
+import os
 import sys
 from concurrent.futures import Future
 from pathlib import Path
@@ -16,13 +17,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from photod.bayes import FLAG_NO_PRIOR, FLAG_POOR_FIT, getEstimatesMeta, unfittedEstimates
+from photod.bayes import FLAG_NO_PRIOR, getEstimatesMeta, unfittedEstimates
 from photod.priors import getBayesConstants
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "run_dp2.py"
-DATA = Path(__file__).resolve().parents[2] / "data"
-PRIORS = DATA / "priors_dp2.npz"
-needsPriors = pytest.mark.skipif(not PRIORS.exists(), reason="the prior maps do not ship here")
 # the command line of a run, as far as what it asks of the fit is concerned
 SETTINGS = dict(
     catalog="/data/dp2",
@@ -34,6 +32,7 @@ SETTINGS = dict(
     no_dust_map=False,
     dust_curves="/data/dust.npz",
     cone=None,
+    no_input_columns=False,
 )
 
 
@@ -72,9 +71,23 @@ def dustFile(path, nside=8, covered=(0, 1)):
     return path
 
 
-def asTable(constants):
-    """The grid constants as a table of name and value, the other shape a prior file may record them in."""
-    return np.array([[name, str(value)] for name, value in constants.items()])
+def priorIndex(path, covered=(100, 2000)):
+    """A prior file holding only the index of its sky pixels, order 5, with maps for the given pixels."""
+    index = np.full(12 * 4**5, -1, dtype=np.int32)
+    index[list(covered)] = np.arange(len(covered), dtype=np.int32)
+    np.savez(path, index=index, order=5)
+    return path
+
+
+def fittedStars(ra, dec):
+    """Prepared stars at the given positions, with what the fit reads of each."""
+    n = len(ra)
+    colors = ("ug", "gr", "ri", "iz", "zy")
+    return pd.DataFrame(
+        {"objectId": np.arange(n), "ra": ra, "dec": dec, "rmag": np.full(n, 20.0), "Ar": np.zeros(n)}
+        | {color: np.full(n, 0.5) for color in colors}
+        | {color + "Err": np.full(n, 0.02) for color in colors}
+    )
 
 
 def estimatesFrame(ra, dec):
@@ -110,13 +123,14 @@ def test_the_fit_reads_the_curves_the_sightlines_were_looked_up_in(run, tmp_path
     """The flat row is only the flat row if the table the fit reads is the one the index was resolved in."""
     monkeypatch.setattr(run, "PARAMS", {})
     monkeypatch.setattr(run, "CURVES", {})
-    monkeypatch.setattr(run, "globalParameters", lambda floor, useDustMap, curves=None, arMax=5.0: curves)
+    monkeypatch.setattr(run, "globalParameters", lambda floor, useDustMap, curves, *rest: curves)
     path = str(dustFile(tmp_path / "curves.npz"))
+    rest = (str(run.RUN_LOCUS_FILE),)
 
-    curves = run.loadParams((0.03, True, path, 8.0))
+    curves = run.loadParams((0.03, True, path, 8.0, *rest))
     assert curves is run.loadCurves(path), "the fit was given another table than the index was resolved in"
     assert np.all(curves["shapes"][-1] == 0), "the table the fit reads has no flat sightline at its end"
-    assert run.loadParams((0.03, True, "", 8.0)) is None, "a run with no dust curves was given some"
+    assert run.loadParams((0.03, True, "", 8.0, *rest)) is None, "a run with no dust curves was given some"
 
 
 def test_an_nside_that_is_not_a_power_of_two_is_an_error(run, tmp_path):
@@ -129,16 +143,10 @@ def test_an_nside_that_is_not_a_power_of_two_is_an_error(run, tmp_path):
         run.readCurves(str(dustFile(tmp_path / "odd.npz", nside=12)))
 
 
-@needsPriors
-def test_a_star_with_no_prior_map_is_kept_and_flagged(run, monkeypatch):
-    """The maps cover the footprint they were built for, which is not the one the stars came from.
-
-    The pixels come from the index of the maps that ship here, which is 49 kB of that 140 MB file and the
-    only part of it this reads. When this was written the file was missing three of the order 5 pixels its
-    own dust file covers, so the sky it does not reach is not a hypothetical.
-    """
+def test_a_star_with_no_prior_map_is_kept_and_flagged(run, monkeypatch, tmp_path):
+    """The maps cover the footprint they were built for, which is not the one the stars came from."""
     globalParams = SimpleNamespace(computeMrTrue=True, fitColors=("ug", "gr", "ri", "iz", "zy"))
-    with np.load(PRIORS) as data:
+    with np.load(priorIndex(tmp_path / "priors.npz")) as data:
         index, order = np.asarray(data["index"]), int(data["order"])
     covered = np.where(index >= 0)[0][:2]
     missing = np.where(index < 0)[0][:2]
@@ -147,8 +155,10 @@ def test_a_star_with_no_prior_map_is_kept_and_flagged(run, monkeypatch):
     monkeypatch.setattr(
         run,
         "loadPriors",
-        lambda path: {"index": index, "order": order, "kde": maps}
-        | dict.fromkeys(("rmag", "xGrid", "yGrid"), np.zeros(4)),
+        lambda path: (
+            {"index": index, "order": order, "kde": maps}
+            | dict.fromkeys(("rmag", "xGrid", "yGrid"), np.zeros(4))
+        ),
     )
     monkeypatch.setattr(run, "priorGridFromMaps", lambda *args: {0: np.zeros(4)})
     # a real fit is minutes of locus; what matters here is which stars reach it and what becomes of the rest
@@ -159,17 +169,13 @@ def test_a_star_with_no_prior_map_is_kept_and_flagged(run, monkeypatch):
     )
 
     pixels = [covered[0], covered[1], covered[1], missing[0], missing[1]]
-    ra, dec = zip(*[pixelCentre(pixel, order) for pixel in pixels], strict=True)
-    stars = pd.DataFrame(
-        {"objectId": np.arange(5), "ra": ra, "dec": dec, "rmag": np.full(5, 20.0), "Ar": np.zeros(5)}
-        | {color + "Err": np.full(5, 0.02) for color in globalParams.fitColors}
-    )
+    stars = fittedStars(*zip(*[pixelCentre(pixel, order) for pixel in pixels], strict=True))
     estimates = run.fitPartition(stars, "priors.npz", (0.03, True, "", 8.0), 100)
 
     assert len(estimates) == len(stars), "a star was dropped for the sky it sits in"
     assert sorted(estimates["objectId"]) == sorted(stars["objectId"])
     flags = dict(zip(estimates["objectId"], estimates["fit_flags"], strict=True))
-    assert all(flags[star] == FLAG_NO_PRIOR | FLAG_POOR_FIT for star in (3, 4)), "the rows do not say why"
+    assert all(flags[star] == FLAG_NO_PRIOR for star in (3, 4)), "the rows do not say why"
     assert not any(flags[star] & FLAG_NO_PRIOR for star in (0, 1, 2)), "a fitted star was marked unfittable"
 
 
@@ -187,6 +193,18 @@ def test_an_answer_is_either_whole_or_not_there(run, tmp_path):
     with pytest.raises(KeyboardInterrupt):
         run.writeAtomically(tmp_path / "half.parquet", killed)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["answers.parquet"], "a temporary file was left"
+
+
+def test_an_answer_can_be_read_by_whoever_can_read_the_files_of_its_owner(run, tmp_path):
+    """The catalog is written for other people: a temporary file is made readable by its owner alone."""
+    path = tmp_path / "answers.parquet"
+    frame = estimatesFrame(*zip(*[pixelCentre(p, 5) for p in (0, 1, 2)], strict=True))
+    umask = os.umask(0o022)
+    try:
+        run.writeAtomically(path, lambda name: run.withSpatialIndex(frame).to_parquet(name, index=False))
+    finally:
+        os.umask(umask)
+    assert path.stat().st_mode & 0o777 == 0o644
 
 
 def test_a_partition_that_is_already_written_is_not_fitted_again(run, tmp_path):
@@ -317,8 +335,8 @@ def test_a_resumed_shard_writes_the_metadata_again(run, tmp_path):
     inside = [pixelCentre(pixels[0].pixel * 4 + corner, 4) for corner in range(4)]
     run.writePartition(base, pixels[0], estimatesFrame(*zip(*inside, strict=True)))
     assert run.finishShard(base, "photod", (0, 2), everything) is None
-    assert run.finishShard(base, "photod", (1, 2), everything) is True   # shard 1's partition failed
-    run.startShard(base, (1, 2))                                            # its resume
+    assert run.finishShard(base, "photod", (1, 2), everything) is True  # shard 1's partition failed
+    run.startShard(base, (1, 2))  # its resume
     inside = [pixelCentre(pixels[1].pixel * 4 + corner, 4) for corner in range(4)]
     run.writePartition(base, pixels[1], estimatesFrame(*zip(*inside, strict=True)))
     assert run.finishShard(base, "photod", (1, 2), everything) is True
@@ -373,7 +391,7 @@ def test_the_maps_are_decoded_the_way_the_file_that_holds_them_says(run):
     """The quantisation is shared with scripts/make_priors.py, so the file has to carry its own end of it."""
     kde = np.array([[[[0, 128, 255]]]], dtype=np.uint8)
     scale = np.ones((1, 1), dtype=np.float32)
-    eight = run.priorMaps({"kde": kde, "kdeScale": scale})
+    eight = run.priorMaps({"kde": kde, "kdeScale": scale, "decades": 8.0})
     four = run.priorMaps({"kde": kde, "kdeScale": scale, "decades": 4.0})
 
     assert eight[0, 0, 0, 2] == pytest.approx(1.0) and four[0, 0, 0, 2] == pytest.approx(1.0)
@@ -382,39 +400,43 @@ def test_the_maps_are_decoded_the_way_the_file_that_holds_them_says(run):
     # hundred, and reading a map with the wrong one of them tilts every prior it holds
     assert eight[0, 0, 0, 1] == pytest.approx(10 ** (128 / 255 * 8 - 8), rel=1e-5)
     assert four[0, 0, 0, 1] == pytest.approx(10 ** (128 / 255 * 4 - 4), rel=1e-5)
-    assert run.priorDecades({"kde": kde}) == run.PRIOR_DECADES
+
+
+def test_the_log_says_which_kind_of_prior_maps_a_run_reads(run, tmp_path, capsys):
+    """Compact maps and full-resolution ones fit the same way and must not look the same in the log."""
+    constants = json.dumps(getBayesConstants())
+    np.savez(tmp_path / "compact.npz", kde=np.zeros((3, 2, 4, 5), np.uint8), decades=6.0, constants=constants)
+    full = np.zeros((3, 2, 7, 9), np.float32)
+    np.savez_compressed(tmp_path / "full.npz", kde=full, decades=8.0, constants=constants)
+    run.checkPriorFile(tmp_path / "compact.npz")
+    assert "compact maps, a byte of log over 6 decades" in capsys.readouterr().out
+    run.checkPriorFile(tmp_path / "full.npz")
+    said = capsys.readouterr().out
+    assert "full-resolution float32 maps on 7 x 9 grid points, for 3 sky pixels" in said
+    assert "compact" not in said
 
 
 def test_prior_maps_built_on_another_grid_are_refused(run, tmp_path):
     """The maps are read back on the grid they were tabulated on; another grid is wrong everywhere.
 
-    scripts/make_priors.py records the grid as JSON, and a table of name and value is read as well, so that
-    the two scripts have to agree on the file rather than on the shape of one entry of it.
+    scripts/make_priors.py records the grid as JSON beside the maps, and the decades a compact map is
+    decoded with, so a file without either of them is refused rather than read with a guess.
     """
     constants = getBayesConstants()
     maps = np.zeros((1, 1, 2, 2), dtype=np.uint8)
-    for shape, recorded in (("json", json.dumps(constants)), ("table", asTable(constants))):
-        np.savez(tmp_path / f"{shape}.npz", kde=maps, decades=6.0, constants=recorded)
-        with np.load(tmp_path / f"{shape}.npz") as data:
-            assert run.priorConstants(data) == constants, f"the {shape} the grid is recorded in was not read"
-        run.checkPriorFile(tmp_path / f"{shape}.npz")
+    np.savez(tmp_path / "right.npz", kde=maps, decades=6.0, constants=json.dumps(constants))
+    with np.load(tmp_path / "right.npz") as data:
+        assert run.priorConstants(data) == constants, "the grid the file records was not read"
+    run.checkPriorFile(tmp_path / "right.npz")
 
-    np.savez(tmp_path / "wrong.npz", kde=maps, constants=asTable(constants | {"FeHNpts": 48}))
+    np.savez(tmp_path / "wrong.npz", kde=maps, decades=6.0, constants=json.dumps(constants | {"FeHNpts": 48}))
     with pytest.raises(SystemExit, match="FeHNpts"):
         run.checkPriorFile(tmp_path / "wrong.npz")
-    np.savez(tmp_path / "odd.npz", kde=maps, constants=np.zeros(3))
-    with pytest.raises(SystemExit, match="constants"):
-        run.checkPriorFile(tmp_path / "odd.npz")
-
-
-@needsPriors
-def test_the_prior_maps_that_ship_are_taken_as_they_come(run):
-    """They record neither the grid nor the decades, and reading them must not depend on either.
-
-    Only the metadata of the file is touched here: npz members are read when they are asked for, and the
-    maps themselves are 140 MB.
-    """
-    run.checkPriorFile(PRIORS)
+    recorded = {"constants": dict(decades=6.0), "decades": dict(constants=json.dumps(constants))}
+    for name, kept in recorded.items():
+        np.savez(tmp_path / "unrecorded.npz", kde=maps, **kept)
+        with pytest.raises(SystemExit, match=f"records no {name}"):
+            run.checkPriorFile(tmp_path / "unrecorded.npz")
 
 
 def test_the_pool_is_kept_fed_rather_than_handed_the_whole_survey(run, monkeypatch):
@@ -544,9 +566,24 @@ def test_an_r_error_the_fit_would_not_read_is_refused_rather_than_dropped(run):
     """
     # every convention an outside catalogue has been seen to use: Rubin's Err, Gaia's and csv's _error,
     # SDSS's err_r, VizieR's e_rmag, and sigma. Each carries a real r error, so each must stop the run
-    for odd in ("rPsfMagErr", "r_err", "rMagErr", "rmag_error", "r_error", "rMagError", "err_r",
-                "e_rmag", "sigma_rmag", "rmagSigma", "rmagErrPsf", "r_psfMagErr", "rmagUncertainty",
-                "rSigma", "rErrTotal", "r_cModelMagErr"):
+    for odd in (
+        "rPsfMagErr",
+        "r_err",
+        "rMagErr",
+        "rmag_error",
+        "r_error",
+        "rMagError",
+        "err_r",
+        "e_rmag",
+        "sigma_rmag",
+        "rmagSigma",
+        "rmagErrPsf",
+        "r_psfMagErr",
+        "rmagUncertainty",
+        "rSigma",
+        "rErrTotal",
+        "r_cModelMagErr",
+    ):
         with pytest.raises(SystemExit, match="does not read"):
             run.rmagErrorColumn(run.FIT_COLUMNS + [odd])
 
@@ -555,10 +592,27 @@ def test_an_r_error_the_fit_would_not_read_is_refused_rather_than_dropped(run):
     # and nothing that merely mentions an error may stop it. The survey measures errors on plenty of r-band
     # quantities that are not its magnitude, and a wide catalogue carrying them alongside the colours used to
     # fit, so it still has to
-    for safe in ("rzErr", "riErrTotal", "parallax_error", "ra_error", "dec_error", "mjd_err",
-                 "g_psfMagErr", "i_psfMagErr", "e_gmag", "ebv",
-                 "r_psfFluxErr", "r_cModelFluxErr", "r_gaapFluxErr", "r_kronFluxErr", "r_calibFluxErr",
-                 "r_ixxErr", "r_iyyErr", "r_raErr", "r_decErr"):
+    for safe in (
+        "rzErr",
+        "riErrTotal",
+        "parallax_error",
+        "ra_error",
+        "dec_error",
+        "mjd_err",
+        "g_psfMagErr",
+        "i_psfMagErr",
+        "e_gmag",
+        "ebv",
+        "r_psfFluxErr",
+        "r_cModelFluxErr",
+        "r_gaapFluxErr",
+        "r_kronFluxErr",
+        "r_calibFluxErr",
+        "r_ixxErr",
+        "r_iyyErr",
+        "r_raErr",
+        "r_decErr",
+    ):
         assert run.rmagErrorColumn(run.FIT_COLUMNS + [safe]) is None, f"{safe} was taken for the r error"
     # the script's own raw columns are the sharpest case: a catalogue carrying both shapes must still fit
     assert run.rmagErrorColumn(run.FIT_COLUMNS + run.RAW_COLUMNS) is None, "the raw columns stopped the run"
@@ -597,6 +651,98 @@ def test_an_unscaled_run_records_no_scale_so_a_catalog_fitted_before_it_resumes(
     assert "arScale" not in flat, "a fit that reads no extinction recorded a scale for one"
 
 
+def test_the_default_locus_is_not_recorded_so_a_catalog_fitted_before_it_resumes(run):
+    """The default goes by its absence, as the path of the repository is no part of the fit; another is kept."""
+    assert "locus" not in run.runConfiguration(SimpleNamespace(**SETTINGS))
+    named = run.runConfiguration(SimpleNamespace(**(SETTINGS | {"locus": str(run.RUN_LOCUS_FILE)})))
+    assert "locus" not in named, "the default locus, named, was recorded as another"
+    other = run.runConfiguration(SimpleNamespace(**(SETTINGS | {"locus": "/data/other_locus.txt"})))
+    assert other["locus"] == "/data/other_locus.txt"
+
+
+def inputTable(objectIds, qFlag):
+    """A prepared catalog's rows for the given stars, with columns the fit does not read and one named like
+    an answer."""
+    import pyarrow as pa
+
+    n = len(objectIds)
+    return pa.table(
+        {
+            "objectId": pa.array(objectIds, pa.int64()),
+            "ra": pa.array(np.zeros(n)),
+            "dec": pa.array(np.zeros(n)),
+            "rmag": pa.array(np.full(n, 20.0), pa.float32()),
+            "rErr": pa.array(0.01 * (1 + np.asarray(objectIds)), pa.float32()),
+            "q_flag": pa.array(qFlag, pa.int64()),
+            "chi2min": pa.array(np.full(n, -1.0)),
+        }
+    )
+
+
+def test_a_prepared_catalog_may_name_its_position_as_the_survey_does(run):
+    """coord_ra and coord_dec are read as ra and dec, and the catalog is fitted as a prepared one."""
+    survey = ["coord_ra" if c == "ra" else "coord_dec" if c == "dec" else c for c in run.FIT_COLUMNS]
+    read = run.inputColumns(survey + ["Ar_SFD", "rErr", "q_flag"], "Ar_SFD")
+    assert read[:3] == ["objectId", "coord_ra", "coord_dec"] and "u_psfFlux" not in read
+    assert run.keptColumns(survey + ["q_flag", "_healpix_29"], read) == survey + ["q_flag"]
+    frame = pd.DataFrame({c: np.arange(2.0) for c in survey + ["Ar_SFD"]})
+    frame["coord_ra"], frame["coord_dec"] = [10.0, 11.0], [-5.0, -6.0]
+    stars = run.prepareStars(frame, None, "Ar_SFD")
+    assert list(stars["ra"]) == [10.0, 11.0] and list(stars["dec"]) == [-5.0, -6.0]
+    # a catalog with the colours but no position under either name is not a prepared one
+    assert run.preparedColumns([c for c in run.FIT_COLUMNS if c != "ra"]) is None
+
+
+def test_the_catalog_columns_are_written_beside_the_answers(run):
+    """Matched by objectId whatever order either comes in, each written once, and in the catalog's types."""
+    answers = estimatesFrame([10.0, 11.0, 12.0], [0.0, 1.0, 2.0])
+    inputs = inputTable([2, 0, 1], [None, 5, 7])
+    out = run.withInputColumns(answers, inputs, "part.parquet")
+
+    assert list(out.columns) == list(answers.columns) + ["rErr", "q_flag", "input_chi2min"]
+    assert np.allclose(out["rErr"].to_numpy(float), 0.01 * (1 + out["objectId"].to_numpy()))
+    assert out["q_flag"].tolist()[:2] == [5, 7] and pd.isna(out["q_flag"].tolist()[2])
+    assert str(out["q_flag"].dtype) == "int64[pyarrow]", "a missing value turned the integers into floats"
+    assert np.all(out["chi2min"].to_numpy() == answers["chi2min"].to_numpy()), "an answer was overwritten"
+    with pytest.raises(ValueError, match="--no-input-columns"):
+        run.withInputColumns(answers, inputTable([0, 0, 1], [1, 2, 3]))
+    # the position the answers were read from is not written again, under the survey's names either
+    surveyNamed = inputTable([2, 0, 1], [1, 2, 3]).rename_columns(
+        ["objectId", "coord_ra", "coord_dec", "rmag", "rErr", "q_flag", "chi2min"]
+    )
+    assert "coord_ra" not in run.withInputColumns(answers, surveyNamed).columns
+
+
+def test_a_prepared_catalog_is_kept_whole_and_the_survey_table_as_read(run):
+    """The survey object table has over a thousand columns, so of that only what the fit reads is kept."""
+    prepared = run.FIT_COLUMNS + ["Ar_SFD", "rErr", "q_flag", "_healpix_29", "Norder", "Dir", "Npix"]
+    read = run.inputColumns(prepared, "Ar_SFD")
+    assert run.keptColumns(prepared, read) == run.FIT_COLUMNS + ["Ar_SFD", "rErr", "q_flag"]
+    survey = run.RAW_COLUMNS + ["shape_xx", "_healpix_29"]
+    assert run.keptColumns(survey, run.inputColumns(survey, "Ar")) == run.RAW_COLUMNS
+    assert run.runConfiguration(SimpleNamespace(**SETTINGS))["inputColumns"] is True
+    alone = run.runConfiguration(SimpleNamespace(**(SETTINGS | {"no_input_columns": True})))
+    assert "inputColumns" not in alone, "a run without them would no longer resume one written before them"
+
+
+def test_partitions_with_the_catalog_columns_read_back_as_one_catalog(run, tmp_path):
+    """One partition with a missing integer and one without must still agree on its type."""
+    import lsdb
+    from hats.pixel_math import HealpixPixel
+
+    base = tmp_path / "photod"
+    pixels = [HealpixPixel(3, 0), HealpixPixel(3, 5)]
+    for pixel, flags in zip(pixels, ([None, 1, 2, 3], [4, 5, 6, 7]), strict=True):
+        answers = estimatesFrame(*zip(*[pixelCentre(pixel.pixel * 4 + c, 4) for c in range(4)], strict=True))
+        answers["objectId"] += 4 * pixel.pixel
+        inputs = inputTable(answers["objectId"].tolist(), flags)
+        run.writePartition(base, pixel, run.withInputColumns(answers, inputs))
+    assert run.writeCatalogMetadata(base, "photod", pixels, 8) is True
+    back = lsdb.open_catalog(base).compute()
+    assert len(back) == 8 and {"rErr", "q_flag", "input_chi2min"} <= set(back.columns)
+    assert back["q_flag"].isna().sum() == 1
+
+
 def test_a_resume_that_asks_for_another_fit_is_refused(run, tmp_path):
     """A partition already written is kept whatever this run asked for, so the two have to agree.
 
@@ -625,10 +771,18 @@ def test_a_resume_that_asks_for_another_fit_is_refused(run, tmp_path):
         ("cone", [30.0, 15.0, 1.0]),
         ("catalog", "/data/dp3"),
         ("ar_scale", 0.86),
+        ("locus", "/data/other_locus.txt"),
     ):
         other = run.runConfiguration(SimpleNamespace(**(settings | {name: value})))
         with pytest.raises(SystemExit, match="--overwrite"):
             run.recordConfiguration(base, other)
+
+    # and the other way round: a setting the record holds and this run no longer asks for
+    scaled = run.runConfiguration(SimpleNamespace(**(settings | {"ar_scale": 0.86})))
+    (base / run.RUN_FILE).write_text(json.dumps(scaled))
+    with pytest.raises(SystemExit, match="arScale"):
+        run.recordConfiguration(base, wanted)
+    (base / run.RUN_FILE).write_text(json.dumps(wanted))
 
     # how the work is divided up does not change an answer, so a run must be free to finish elsewhere
     divided = settings | {"workers": 8, "chunk": 10, "batch_size": 4000, "batch_bytes": 1 << 30}
@@ -643,10 +797,57 @@ def test_a_resume_that_asks_for_another_fit_is_refused(run, tmp_path):
     assert flat == bare and flat["dustCurves"] == "" and flat["arColumn"] is None
 
 
+def test_a_resume_that_differs_only_in_the_catalog_columns_is_told_the_option_that_mends_it(run, tmp_path):
+    """The catalog's own columns change what a partition holds, not an answer, so a fit again is not the fix.
+
+    A result written without them is resumed with --no-input-columns, and one written with them without it.
+    """
+    from hats.pixel_math import HealpixPixel
+
+    base = tmp_path / "photod"
+    frame = estimatesFrame(*zip(*[pixelCentre(p, 5) for p in (7, 8)], strict=True))
+    run.writePartition(base, HealpixPixel(5, 1), frame)
+    alone = run.runConfiguration(SimpleNamespace(**(SETTINGS | {"no_input_columns": True})))
+    beside = run.runConfiguration(SimpleNamespace(**SETTINGS))
+    run.recordConfiguration(base, alone)
+    with pytest.raises(SystemExit, match="resume it with --no-input-columns"):
+        run.recordConfiguration(base, beside)
+    (base / run.RUN_FILE).write_text(json.dumps(beside))
+    with pytest.raises(SystemExit, match="resume it without --no-input-columns"):
+        run.recordConfiguration(base, alone)
+    # with anything else differing as well it is another fit, and refused as one
+    other = run.runConfiguration(SimpleNamespace(**(SETTINGS | {"no_input_columns": True, "floor": 0.05})))
+    with pytest.raises(SystemExit, match="--overwrite"):
+        run.recordConfiguration(base, other)
+
+
+def test_overwrite_keeps_the_answers_when_the_prior_file_will_not_do(run, tmp_path, monkeypatch):
+    """--overwrite removes the result, so the prior file is checked first and a bad one costs nothing."""
+    base = tmp_path / "photod"
+    base.mkdir()
+    (base / "answers.parquet").write_text("written by an earlier run")
+    monkeypatch.setattr(run, "mapFile", lambda path: tmp_path / "unpacked.kde.npy")
+    maps, scale = np.zeros((1, 1, 2, 2), dtype=np.uint8), np.ones((1, 1), dtype=np.float32)
+    wrong = json.dumps(getBayesConstants() | {"FeHNpts": 48})
+    np.savez(tmp_path / "wrong.npz", kde=maps, kdeScale=scale, decades=8.0, constants=wrong)
+    with pytest.raises(SystemExit, match="FeHNpts"):
+        run.openResult(base, tmp_path / "wrong.npz", overwrite=True)
+    assert (base / "answers.parquet").exists(), "the answers went before the prior file was looked at"
+
+    right = json.dumps(getBayesConstants())
+    np.savez(tmp_path / "right.npz", kde=maps, kdeScale=scale, decades=8.0, constants=right)
+    run.openResult(base, tmp_path / "right.npz", overwrite=False)
+    assert (base / "answers.parquet").exists(), "the answers went without --overwrite"
+    assert not (tmp_path / "unpacked.kde.npy").exists(), "unpacked before the resume could be refused"
+    run.openResult(base, tmp_path / "right.npz", overwrite=True)
+    assert base.is_dir() and not any(base.iterdir()), "--overwrite left the earlier result in place"
+    assert (tmp_path / "unpacked.kde.npy").exists(), "the result went before the maps were unpacked"
+
+
 def test_a_directory_with_no_answers_in_it_takes_the_settings_it_is_given(run, tmp_path, capsys):
     """What the refusal protects is the answers, and a run can exit before it has written any.
 
-    A prior file it cannot read or a column the catalog has not got ends a run after it has recorded itself,
+    Prior maps it cannot unpack or a column the catalog has not got end a run after it has recorded itself,
     and the corrected command would then be refused by the empty directory the first one left.
     """
     from hats.pixel_math import HealpixPixel
@@ -715,61 +916,22 @@ def test_a_partition_is_written_where_the_dataset_scan_cannot_see_it(run, tmp_pa
     # the file put back where the write had it, as a kernel kill between the write and the rename leaves it
     seen[0].write_bytes(b"PAR1 and then the run was killed")
     assert run.writeCatalogMetadata(base, "photod", pixels, 12) is True, "a leftover broke the metadata step"
-    assert run.sweepOrphans(base) == 0, "there was nothing in the dataset to sweep"
 
 
-def test_an_orphan_of_an_earlier_version_is_swept_and_the_failure_is_visible(run, tmp_path, capsys):
-    """Earlier runs wrote the temporary file beside the partition, where it breaks every run that follows."""
-    from hats.pixel_math import HealpixPixel
-
-    base = tmp_path / "photod"
-    pixels = [HealpixPixel(3, 0)]
-    inside = [pixelCentre(corner, 4) for corner in range(4)]
-    path = run.writePartition(base, pixels[0], estimatesFrame(*zip(*inside, strict=True)))
-    orphan = path.with_name("Npix=40-ab12cd34.parquet")
-    orphan.write_bytes(b"PAR1 and then the run was killed")
-
-    assert run.writeCatalogMetadata(base, "photod", pixels, 4) is False, "the orphan did not break anything"
-    assert "the catalog index is not" in capsys.readouterr().out, "the failure was not reported"
-    assert run.sweepOrphans(base) == 1 and not orphan.exists(), "the orphan was not swept"
-    assert run.writeCatalogMetadata(base, "photod", pixels, 4) is True, "sweeping did not repair the catalog"
-    assert path.exists(), "sweeping took a real partition with it"
-
-
-def test_the_pool_replaces_its_workers_only_where_the_interpreter_can(run, monkeypatch):
-    """max_tasks_per_child arrived in Python 3.11 and this package supports 3.10, where it is a TypeError."""
-    import multiprocessing
-
-    monkeypatch.setattr(run, "WORKERS_REPLACED", True)
+def test_the_pool_replaces_its_workers_every_chunk(run):
+    """max_tasks_per_child is only allowed with a pool that spawns its workers rather than forking them."""
     options = run.poolOptions(400)
     assert options["max_tasks_per_child"] == 400, "the workers are no longer replaced"
     assert options["mp_context"].get_start_method() == "spawn"
     assert "max_tasks_per_child" not in run.poolOptions(0), "a chunk of zero asked for replacement anyway"
-
-    monkeypatch.setattr(run, "WORKERS_REPLACED", False)
-    older = run.poolOptions(400)
-    assert "max_tasks_per_child" not in older, "an older interpreter was handed an argument it has not got"
-    assert isinstance(older["mp_context"], type(multiprocessing.get_context("spawn")))
-    # the pool has to be buildable with exactly what poolOptions returns, on either interpreter
-    run.ProcessPoolExecutor(max_workers=1, **older).shutdown()
+    # the pool has to be buildable with exactly what poolOptions returns
+    run.ProcessPoolExecutor(max_workers=1, **options).shutdown()
 
 
-def test_the_pool_says_when_it_cannot_replace_its_workers(run, monkeypatch, capsys):
-    """A survey-wide run on 3.10 grows without bound, so it is worth one line rather than a surprise."""
-    monkeypatch.setattr(run, "WORKERS_REPLACED", False)
-    run.poolOptions(400)
-    printed = capsys.readouterr().out
-    assert "replace a worker" in printed and "memory" in printed, "nothing said the memory would grow"
-    monkeypatch.setattr(run, "WORKERS_REPLACED", True)
-    run.poolOptions(400)
-    assert capsys.readouterr().out == "", "an interpreter that can replace a worker was warned anyway"
-
-
-@needsPriors
-def test_the_batch_memory_budget_reaches_the_fit(run, monkeypatch):
+def test_the_batch_memory_budget_reaches_the_fit(run, monkeypatch, tmp_path):
     """--batch-bytes bounds one batch of one worker, and has to arrive at the call that makes the batch."""
     globalParams = SimpleNamespace(computeMrTrue=True, fitColors=("ug", "gr", "ri", "iz", "zy"))
-    with np.load(PRIORS) as data:
+    with np.load(priorIndex(tmp_path / "priors.npz")) as data:
         index, order = np.asarray(data["index"]), int(data["order"])
     covered = int(np.where(index >= 0)[0][0])
     maps = np.zeros((int(index.max()) + 1, 4, 4, 4))
@@ -778,8 +940,10 @@ def test_the_batch_memory_budget_reaches_the_fit(run, monkeypatch):
     monkeypatch.setattr(
         run,
         "loadPriors",
-        lambda path: {"index": index, "order": order, "kde": maps}
-        | dict.fromkeys(("rmag", "xGrid", "yGrid"), np.zeros(4)),
+        lambda path: (
+            {"index": index, "order": order, "kde": maps}
+            | dict.fromkeys(("rmag", "xGrid", "yGrid"), np.zeros(4))
+        ),
     )
     monkeypatch.setattr(run, "priorGridFromMaps", lambda *args: {0: np.zeros(4)})
 
@@ -789,10 +953,24 @@ def test_the_batch_memory_budget_reaches_the_fit(run, monkeypatch):
 
     monkeypatch.setattr(run, "makeBayesEstimates3d", watched)
     ra, dec = pixelCentre(covered, order)
-    stars = pd.DataFrame(
-        {"objectId": [0], "ra": [ra], "dec": [dec], "rmag": [20.0], "Ar": [0.0]}
-        | {color + "Err": [0.02] for color in globalParams.fitColors}
-    )
+    stars = fittedStars([ra], [dec])
     run.fitPartition(stars, "priors.npz", (0.03, True, "", 8.0), 100, 1 << 30)
 
     assert asked == {"batchSize": 100, "batchBytes": 1 << 30}, "the batch budget did not reach the fit"
+
+
+def test_the_posteriors_of_a_partition_are_written_beside_the_catalog(run, tmp_path):
+    """One npz per partition, outside the dataset, with the grids and one row per fitted star in order."""
+    grids = {"FeH": np.linspace(-2.5, 0.5, 4), "Qr": np.linspace(-1.0, 15.0, 5)}
+    pieces = [
+        (np.array([7, 3]), {"FeH": np.full((2, 4), 0.25), "Qr": np.full((2, 5), 0.2)}, grids),
+        (np.array([5]), {"FeH": np.eye(1, 4), "Qr": np.eye(1, 5)}, grids),
+    ]
+    path = run.writePosteriors(tmp_path / "result", SimpleNamespace(order=5, pixel=42), pieces)
+    assert path == tmp_path / "result" / "posteriors" / "Norder=5" / "Npix=42.npz"
+    assert "dataset" not in path.parts, "the posteriors would be read as part of the catalog"
+    with np.load(path) as data:
+        assert data["objectId"].tolist() == [7, 3, 5]
+        assert data["FeH"].shape == (3, 4) and data["Qr"].shape == (3, 5)
+        np.testing.assert_allclose(data["FeH_grid"], grids["FeH"], rtol=1e-6)
+        np.testing.assert_allclose(data["Qr"][2], np.eye(1, 5)[0])

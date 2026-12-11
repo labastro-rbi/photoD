@@ -1,13 +1,15 @@
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 
 from photod.locus import extcoeff, locusPlateau
+from photod.stats import MULTIMODALITY_SMOOTHING, smoothingGrid
 
 
 @dataclass
 class GlobalParams:
-    """Fixed inputs of the Bayes fit: locus grid, 3D color model, A_r grid and the tables derived from them.
+    """Fixed inputs of the Bayes fit: locus grid, color model, A_r grid and the tables derived from them.
 
     Parameters
     ----------
@@ -15,8 +17,11 @@ class GlobalParams:
         Colors used in the fit, e.g. ("ug", "gr", "ri", "iz", "zy").
     locusData : astropy.table.Table
         Locus on a regular grid of xLabel and yLabel (see locus.subsampleLocusData).
-    ArGridList, locus3DList : dict
-        A_r grids and 3D color models from locus.get3DmodelList.
+    ArGridList : dict
+        A_r grids by name, such as locus.getArGridList() returns; ArGridRange picks one of them.
+    locus3DList : dict, optional
+        The reddened color models of locus.get3DmodelList, which older calls pass. The fit does not use them;
+        when given, they are checked against the locus colors reddened with locus.extcoeff().
     xLabel, yLabel : str
         Grid columns of locusData: [Fe/H] and Mr, or [Fe/H] and tLoc.
     MrColumn : str
@@ -24,8 +29,9 @@ class GlobalParams:
     ArGridRange : str
         "Small", "Medium", "Large" or "Fixed".
     computeMrTrue : bool
-        For a grid in tLoc, also report quantiles of the true Mr (Mr = tLoc above the turn-off, and the Mr of
-        the locus table below it). Qr = Mr + A_r is then computed from the true Mr as well.
+        For a grid in tLoc, also report quantiles of the true Mr (Mr = tLoc fainter than the turn-off,
+        tLoc > turnoffTLoc, and the Mr of the locus table at the turn-off and brighter). Qr = Mr + A_r is
+        then computed from the true Mr as well.
     trueMrLabel : str
         Locus column with the true Mr.
     MrTrueTable : ndarray, optional
@@ -49,12 +55,16 @@ class GlobalParams:
     colorErrFloor : float
         Added in quadrature to every colour error before the fit. The locus is not exact, so with the
         catalog errors alone the posteriors of bright stars are too narrow; 0.03 mag is right for Rubin DP2.
+    multimodalitySmoothing : float
+        Width (mag) of the Gaussian the Qr posterior is smoothed by before its multimodality is measured, so
+        that the comb the separate [Fe/H] tracks make of a giant's posterior does not count as modes (see
+        stats.MULTIMODALITY_SMOOTHING). Zero measures the posterior as it is.
     """
 
     fitColors: tuple
     locusData: object
     ArGridList: dict
-    locus3DList: dict
+    locus3DList: dict = None
     xLabel: str = "FeH"
     yLabel: str = "Mr"
     MrColumn: str = "Mr"
@@ -72,6 +82,7 @@ class GlobalParams:
     ArCurveIndexColumn: str = None
     ArCurveFrac: float = 0.15
     ArCurveFloor: float = 0.05
+    multimodalitySmoothing: float = MULTIMODALITY_SMOOTHING
 
     def __post_init__(self):
         self.FeH1d = np.unique(np.asarray(self.locusData[self.xLabel], dtype=float))
@@ -99,15 +110,20 @@ class GlobalParams:
                 f"the locus rows must run over {self.yLabel} within blocks of increasing {self.xLabel}, "
                 "both ascending"
             )
+        self._warnUnevenAxis(onGrid[1][0])
 
-        # the color model is linear in A_r: colors = locusColors2d + A_r * reddVector
+        # the color model is linear in A_r: colors = locusColors2d + A_r * reddVector, each color reddened by
+        # its name, whatever the column order of the locus table
         C = extcoeff()
         self.reddVector = np.array([C[c[0]] - C[c[1]] for c in self.fitColors])
-        model = np.stack([self.locus3DList[f"Ar{self.ArGridRange}"][c] for c in self.fitColors], axis=-1)
-        self.locusColors2d = (model[:, :, 0, :] - self.Ar1d[0] * self.reddVector).reshape(nFeH * nMr, -1)
-        linear = self.locusColors2d.reshape(nFeH, nMr, 1, -1) + self.Ar1d[:, None] * self.reddVector
-        if not np.allclose(model, linear, rtol=0, atol=1e-9):
-            raise ValueError("locus3DList must hold the locus colors reddened with locus.extcoeff()")
+        self.locusColors2d = np.stack(
+            [np.asarray(self.locusData[c], dtype=float) for c in self.fitColors], axis=-1
+        )
+        if self.locus3DList is not None:
+            model = np.stack([self.locus3DList[f"Ar{self.ArGridRange}"][c] for c in self.fitColors], axis=-1)
+            linear = self.locusColors2d.reshape(nFeH, nMr, 1, -1) + self.Ar1d[:, None] * self.reddVector
+            if not np.allclose(model, linear, rtol=0, atol=1e-9):
+                raise ValueError("locus3DList must hold the locus colors reddened with locus.extcoeff()")
         if nAr > 2 and not np.allclose(np.diff(self.Ar1d), self.dAr, rtol=1e-9, atol=0):
             raise ValueError("the A_r grid must be uniform")
         # the width of the 3D dust prior is sqrt((ArCurveFrac A_r)^2 + ArCurveFloor^2), and the map puts no
@@ -131,7 +147,7 @@ class GlobalParams:
         else:
             # Qr and the distance modulus are built from MrTrue, so on a grid that is not the absolute
             # magnitude they would be the reddened tLoc and a distance wrong by the difference, which on the
-            # DP2 locus reaches five magnitudes above the turn-off and looks like any other answer
+            # DP2 locus reaches five magnitudes brighter than the turn-off and looks like any other answer
             if self.trueMrLabel in self.locusData.colnames and self.yLabel != self.trueMrLabel:
                 raise ValueError(
                     f"the locus is on a {self.yLabel} grid, so computeMrTrue=True is needed for Qr and the "
@@ -151,6 +167,42 @@ class GlobalParams:
         self.QrColsDep = np.where(~independent)[0]
         self.QrIdxIndep = QrIndices[0, independent, :]
         self.QrIdxDep = QrIndices[:, ~independent, :]
+        self.QrSmoothGrid, self.QrSmoothLower, self.QrSmoothUpper, self.QrSmoothKernel = smoothingGrid(
+            self.QrGrid, self.multimodalitySmoothing
+        )
+
+    def _warnUnevenAxis(self, axis):
+        """Warn, without refusing the locus, where the step along yLabel is not the step of the rest of it.
+
+        The fit takes every grid point as dMr wide, so where a value is missing the stretch it stood for gets
+        no prior weight at all. A locus whose segment column puts separate tracks on one axis is taken a
+        segment at a time, since the stretch between two tracks is no hole in either.
+        """
+        names = getattr(self.locusData, "colnames", None) or list(getattr(self.locusData, "columns", []))
+        if "segment" in names:
+            segment = np.asarray(self.locusData["segment"]).reshape(self.FeH1d.size, -1)[0]
+        else:
+            segment = np.zeros(axis.size, dtype=int)
+        uneven = []
+        for k in np.unique(segment):
+            values = axis[segment == k]
+            if values.size < 3:
+                continue
+            steps = np.round(np.diff(values), 9)
+            found, counts = np.unique(steps, return_counts=True)
+            usual = found[np.argmax(counts)]
+            off = ~np.isclose(steps, usual, rtol=1e-6)
+            # a subsampled axis keeps its last value whatever the step leaves over (subsampleLocusData), so a
+            # short last step is how it ends rather than a hole in it
+            off[-1] &= steps[-1] > usual
+            uneven += [f"{values[i]:g} -> {values[i + 1]:g}" for i in np.where(off)[0]]
+        if uneven:
+            shown = ", ".join(uneven[:5]) + (f" and {len(uneven) - 5} more" if len(uneven) > 5 else "")
+            warnings.warn(
+                f"the {self.yLabel} grid of the locus is not evenly spaced ({shown}): a grid value may be "
+                "missing from the locus file, and the points either side of it then carry the wrong prior weight",
+                stacklevel=4,
+            )
 
     def starArgs(self, nAr=None):
         """Arrays used by the per-star computation, with the A_r grid cut to its first nAr values."""
@@ -170,6 +222,10 @@ class GlobalParams:
             "QrColsDep": self.QrColsDep,
             "QrIdxIndep": self.QrIdxIndep[:, :nAr],
             "QrIdxDep": self.QrIdxDep[:, :, :nAr],
+            "QrSmoothGrid": self.QrSmoothGrid,
+            "QrSmoothLower": self.QrSmoothLower,
+            "QrSmoothUpper": self.QrSmoothUpper,
+            "QrSmoothKernel": self.QrSmoothKernel,
             "MrTrueGrid": self.MrTrueGrid,
             "MrTrueIndices": self.MrTrueIndices,
             "MrTrueFlat": self.MrTrueFlat,

@@ -10,8 +10,12 @@ batch of one worker, --chunk for how many partitions a process handles before it
 colour-error floor (0.03 mag), --no-dust-map to run the flat A_r prior, which reads no extinction column
 at all, --dust-curves to shape that prior with a 3D dust map, which is off
 by default and matters at low Galactic latitude, --ar-scale to put an extinction column built with another
-A_r/E(B-V) coefficient on this code's scale, and --ar-max for the top of the A_r grid, which has to be above
-the extinction of the field.
+A_r/E(B-V) coefficient on this code's scale, --ar-max for the top of the A_r grid, which has to be above
+the extinction of the field, and --no-input-columns to write the estimates alone.
+
+Beside its estimates each row carries the columns of the catalog row it was fitted from, so that an answer can
+be judged against what went into it: every column of a prepared catalog, and of the survey object table the
+ones listed below that the fit reads, since that table has over a thousand.
 
 A partition whose answers are already written is left alone, so a run that stopped part way is finished by
 repeating the command; --overwrite starts the result again from nothing. What the run was configured with is
@@ -19,15 +23,20 @@ recorded beside the answers, and a resume that asks for anything else is refused
 two fits inside one catalog. A partition that fails takes only itself down, and the run ends with a non-zero
 status saying how much of the sky is missing.
 
+A prepared catalog carries objectId, rmag, the colours and their errors, and its position as ra and dec or,
+as the survey names it, coord_ra and coord_dec.
+
 Input columns (DP2 object table): coord_ra, coord_dec, objectId, <band>_psfFlux and _psfFluxErr for ugrizy,
 refExtendedness, ebv. Point sources are refExtendedness == 0 with r between 16.5 and 23.5 and S/N > 10 in r,
 > 3 in g and i. A colour whose bands are not both at S/N > 3 is set to 0 with error 9.99 and carries no
 weight. The error on r, which widens the distance modulus, is read from rmagErr or rErr, and a catalog that
 carries one under another name is refused rather than fitted with r taken as exact. The dust-map A_r is
 AR_PER_EBV ebv, the LSST r ratio with the Schlafly & Finkbeiner 2011 recalibration of the map folded in, and
-it bounds the A_r prior; where the 3D map has measured the column through the disc, the smaller of the two is
-the bound, which matters towards the bulge, where the 2D map integrates to infinity and reaches tens of
-magnitudes.
+it only bounds the A_r prior, which is flat from zero to a little above it. With --dust-curves, where the 3D
+map has measured the column through the disc, the smaller of the two is the bound, which matters towards the
+bulge, where the 2D map integrates to infinity and reaches tens of magnitudes.
+
+--locus names another locus than photod.locus.RUN_LOCUS_FILE, which the prior maps must have been built on.
 """
 
 import argparse
@@ -36,8 +45,8 @@ import multiprocessing as mp
 import os
 import re
 import shutil
-import sys
 import tempfile
+import uuid
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 
@@ -61,18 +70,10 @@ from photod.bayes import (  # noqa: E402
     makeBayesEstimates3d,
     unfittedEstimates,
 )
-from photod.locus import (  # noqa: E402
-    RUN_LOCUS_FILE,
-    LSSTsimsLocus,
-    get3DmodelList,
-    make3DlocusList,
-    subsampleLocusData,
-)
+from photod.locus import RUN_LOCUS_FILE, LSSTsimsLocus, getArGridList, subsampleLocusData  # noqa: E402
 from photod.parameters import GlobalParams  # noqa: E402
 from photod.priors import getBayesConstants, priorGridFromMaps  # noqa: E402
 
-DATA = Path(__file__).resolve().parents[1] / "data"
-PRIOR_FILE = DATA / "priors_dp2.npz"
 BANDS = "ugrizy"
 COLORS = ("ug", "gr", "ri", "iz", "zy")
 # A_r per unit of the object table's ebv, which is the SFD map as it was published. Two things go into it: the
@@ -90,16 +91,15 @@ FIT_COLUMNS = ["objectId", "ra", "dec", "rmag"] + [c + s for c in COLORS for s i
 # them; another catalog's spelling is renamed to it rather than passed over, because passed over it fits r as
 # exact and the distance interval comes out too narrow with nothing in the output to say that it happened.
 RMAG_ERROR_NAMES = ("rmagErr", "rErr")
-INPUT_COLUMNS = RAW_COLUMNS  # kept for anything importing the old name
-PRIOR_DECADES = 8.0  # how far below its own peak a compact prior map is kept, for a file that says nothing
 FAILURES_REPORTED = 20  # failed partitions named one by one, after which only the count is kept
 WINDOW = 2  # partitions in the pool per worker, so that a worker always has the next one waiting
 RUN_FILE = "photod_run.json"  # what the run was configured with, beside the answers it wrote
+# columns of the layout of a HATS catalog rather than of its stars, which the answers are given afresh
+HATS_LAYOUT = ("_healpix_29", "Norder", "Dir", "Npix")
+# the names a prepared catalog may give its position: the ones the answers use, or the survey's
+POSITION_NAMES = (("ra", "dec"), ("coord_ra", "coord_dec"))
 PARTIAL = ".partial"  # where a partition is written before it is renamed into the dataset
 SHARDS = ".shards"  # where each process of a --shard run marks itself finished
-# ProcessPoolExecutor learned to replace a worker in Python 3.11, and the package supports 3.10 as well.
-# Checked here rather than at the call so that both paths can be exercised without another interpreter.
-WORKERS_REPLACED = sys.version_info >= (3, 11)
 PRIORS = {}
 PARAMS = {}
 CURVES = {}
@@ -173,26 +173,85 @@ def inputColumns(available, arColumn):
     arColumn is None when the fit reads no extinction at all, which is what the flat A_r prior does, and a
     prepared catalog is then not asked for a column nothing will look at.
     """
-    if set(FIT_COLUMNS) <= set(available):
+    fit = preparedColumns(available)
+    if fit is not None:
         # the r error widens the distance modulus, and a catalogue that carries it should have it used; one
         # that does not is fitted exactly as before, with r taken as exact
         found = rmagErrorColumn(available)
         extra = [found] if found else []
         if arColumn is None:
-            return list(FIT_COLUMNS) + extra
+            return fit + extra
         extinction = [c for c in (arColumn, "ebv") if c in available]
         if not extinction:
             raise SystemExit(
                 f"the prepared catalog carries no extinction column: it has neither {arColumn} nor ebv, "
                 "so name the one it does have with --ar-column"
             )
-        return FIT_COLUMNS + extinction[:1] + extra
+        return fit + extinction[:1] + extra
     missing = [c for c in RAW_COLUMNS if c not in available]
     if missing:
         raise SystemExit(
             f"the catalog has neither the colours nor the fluxes to make them: missing {missing}"
         )
     return RAW_COLUMNS
+
+
+def positionColumns(available):
+    """The columns a catalog holds its position in, as (ra, dec), or None where it has neither pair."""
+    for pair in POSITION_NAMES:
+        if set(pair) <= set(available):
+            return pair
+    return None
+
+
+def preparedColumns(available):
+    """FIT_COLUMNS as this catalog names them, or None for a catalog that does not carry the colours.
+
+    A catalog prepared from the survey keeps the survey's coord_ra and coord_dec as often as it renames them,
+    and refusing it for that would send it down the path for the raw object table, which then asks for fluxes
+    it does not have.
+    """
+    position = positionColumns(available)
+    if position is None:
+        return None
+    named = [dict(zip(("ra", "dec"), position, strict=True)).get(c, c) for c in FIT_COLUMNS]
+    return named if set(named) <= set(available) else None
+
+
+def keptColumns(available, read):
+    """The columns of the catalog that are written beside the answers.
+
+    A prepared catalog is kept whole. It is a table of the stars to fit, and what it carries beyond the
+    colours, a quality flag, another measurement or the truth of a simulation, is what an answer is judged
+    against. The survey object table is not: it has over a thousand columns, light curves among them, so of
+    that only what the fit reads is kept. The columns of the HATS layout are left out, since the answers are
+    given their own.
+    """
+    if preparedColumns(available) is not None:
+        return [c for c in available if c not in HATS_LAYOUT]
+    return list(read)
+
+
+def withInputColumns(estimates, inputs, source=""):
+    """The answers with the catalog's own columns beside them, each row matched to its star by objectId.
+
+    objectId, the position and rmag are in the answers already, as the catalog has them or as they were made
+    from its fluxes, and are not written twice; any other catalog column with the name of an answer is written
+    as input_<name>. The columns keep the types the catalog gives them. Read into numpy, an integer column
+    with a missing value in it would become a float in that partition and stay an integer in the next, and a
+    catalog whose partitions disagree on a type does not read back as one.
+    """
+    ids = pd.Index(inputs.column("objectId").to_numpy())
+    if not ids.is_unique:
+        raise ValueError(
+            f"objectId repeats in {source}, so its columns cannot be matched to the answers: run with "
+            "--no-input-columns"
+        )
+    taken = inputs.take(ids.get_indexer(estimates["objectId"].to_numpy()))
+    copies = ("objectId", "rmag", *(positionColumns(taken.column_names) or ()))
+    taken = taken.drop_columns([c for c in copies if c in taken.column_names])
+    taken = taken.rename_columns([f"input_{c}" if c in estimates.columns else c for c in taken.column_names])
+    return pd.concat([estimates.reset_index(drop=True), taken.to_pandas(types_mapper=pd.ArrowDtype)], axis=1)
 
 
 def prepareStars(df, curves=None, arColumn="", arScale=1.0):
@@ -205,8 +264,9 @@ def prepareStars(df, curves=None, arColumn="", arScale=1.0):
     arScale puts a named column on this code's scale, as --ar-scale describes; an extinction made here from
     ebv already carries AR_PER_EBV and is left alone.
     """
-    if set(FIT_COLUMNS) <= set(df.columns):
-        out = pd.DataFrame({c: df[c].to_numpy() for c in FIT_COLUMNS})
+    fit = preparedColumns(df.columns)
+    if fit is not None:
+        out = pd.DataFrame({c: df[name].to_numpy() for c, name in zip(FIT_COLUMNS, fit, strict=True)})
         found = rmagErrorColumn(df.columns)
         if found:
             out[RMAG_ERROR_NAMES[0]] = df[found].to_numpy(dtype=float)
@@ -299,23 +359,20 @@ def healpixOrder(nside):
     return order
 
 
-def globalParameters(floor, useDustMap, curves=None, arMax=5.0):
+def globalParameters(floor, useDustMap, curves=None, arMax=5.0, locusPath=RUN_LOCUS_FILE):
     """The fit setup: the locus on the tLoc grid, the colour-error floor, the A_r prior.
 
-    The locus is RUN_LOCUS_FILE, read without the two corrections scripts/make_locus.py measures on DP2:
-    both were fitted to the output of this fit and then written into the locus it is measured against, so
-    read that script before applying them again.
+    The locus is --locus, RUN_LOCUS_FILE unless a run names another.
 
     The A_r grid has to reach the extinction of the field: the standard "ArLarge" grid stops at 2.5 mag, and a
     star whose A_r is above the top of the grid has it pinned there, which throws its distance out with it.
     """
     locus = LSSTsimsLocus(
-        fixForStripe82=False, datafile=str(RUN_LOCUS_FILE), colnames=["tLoc", "Mr", "FeH", *COLORS]
+        fixForStripe82=False, datafile=str(locusPath), colnames=["tLoc", "Mr", "FeH", *COLORS]
     )
     locusData = subsampleLocusData(locus, kMr=1, kFeH=1, yLabel="tLoc")
-    ArGridList, locus3DList = get3DmodelList(locusData, COLORS, yLabel="tLoc")
+    ArGridList = getArGridList()
     ArGridList["ArLarge"] = np.arange(0, arMax + 1e-9, 0.02)
-    locus3DList["ArLarge"] = make3DlocusList(locusData, COLORS, [ArGridList["ArLarge"]], yLabel="tLoc")[0]
     dust = {}
     if curves is not None:
         dust = dict(ArCurves=curves["shapes"], ArCurveMu=curves["mu"], ArCurveIndexColumn="dustIndex")
@@ -323,7 +380,6 @@ def globalParameters(floor, useDustMap, curves=None, arMax=5.0):
         COLORS,
         locusData,
         ArGridList,
-        locus3DList,
         yLabel="tLoc",
         MrColumn="tLoc",
         computeMrTrue=True,
@@ -377,39 +433,16 @@ def loadCurves(path):
 def mapFile(path):
     """Where the unpacked maps live: a scratch copy keyed to the file and the time it was written.
 
-    Not beside the maps themselves, which ship with the repository and should not collect half a gigabyte of
-    working file every time a run starts.
+    Not beside the maps themselves, which should not collect gigabytes of working file every time a run
+    starts.
     """
     stamp = int(Path(path).stat().st_mtime)
     return Path(tempfile.gettempdir()) / f"photod-{Path(path).stem}-{stamp}.kde.npy"
 
 
-def priorDecades(data):
-    """How far below its own peak a compact prior map was kept, as the file carrying it says.
-
-    The number is one end of the quantisation and scripts/make_priors.py holds the other, so a file is
-    decoded with the value it was written with rather than with a copy of that value kept here, which would
-    decode every shipped map wrong the day the other end moves. Files written before it was recorded all
-    used eight decades.
-    """
-    return float(data["decades"]) if "decades" in data else PRIOR_DECADES
-
-
 def priorConstants(data):
-    """The grid constants a prior file records, as a dictionary; empty for a file that records none.
-
-    scripts/make_priors.py writes getBayesConstants() beside the maps as JSON, which is one string and needs
-    no pickle to read back. A table of name and value is read as well: what has to be agreed on is the file,
-    not the shape one version of that script happened to store the numbers in.
-    """
-    if "constants" not in data:
-        return {}
-    stored = np.asarray(data["constants"])
-    if stored.ndim == 2 and stored.shape[1] == 2:
-        return {str(name): float(value) for name, value in stored}
-    if stored.dtype.kind == "U" and stored.size == 1:
-        return {str(name): float(value) for name, value in json.loads(str(stored.item())).items()}
-    raise SystemExit(f"the prior file records its constants as {stored.dtype} of shape {stored.shape}")
+    """The grid constants a prior file records: scripts/make_priors.py writes them beside the maps as JSON."""
+    return {str(name): float(value) for name, value in json.loads(str(np.asarray(data["constants"]))).items()}
 
 
 def priorMaps(data):
@@ -417,27 +450,51 @@ def priorMaps(data):
 
     A compact file keeps the log of each map relative to its own peak, to a byte over the decades the file
     records, on every other point of the grid. The maps are smoothed densities, so that loses about 0.008 dex
-    where the prior has any weight, against a chi2 that runs to hundreds.
+    where the prior has any weight, against a chi2 that runs to hundreds. The decades are read from the file
+    rather than from scripts/make_priors.py, which holds the other end of the quantisation, so that a file is
+    decoded with the value it was written with.
     """
     kde = data["kde"]
     if kde.dtype != np.uint8:
         return kde
-    decades = priorDecades(data)
+    decades = float(data["decades"])
     levels = float(np.iinfo(np.uint8).max)
     out = 10 ** (kde.astype(np.float32) / levels * decades - decades)
     out *= data["kdeScale"][:, :, None, None]
     return np.where(kde == 0, 0.0, out).astype(np.float32)
 
 
+def priorMapsHeader(path):
+    """The type and shape of the maps of a prior file, read from the header of the array, not the array.
+
+    Full-resolution maps are gigabytes, and all that is wanted here is which kind of file a run is reading.
+    """
+    import zipfile
+
+    with zipfile.ZipFile(path) as archive, archive.open("kde.npy") as member:
+        version = np.lib.format.read_magic(member)
+        fmt = np.lib.format
+        header = fmt.read_array_header_1_0 if version == (1, 0) else fmt.read_array_header_2_0
+        shape, _, dtype = header(member)
+    return np.dtype(dtype), shape
+
+
 def checkPriorFile(path):
     """Check a prior file against the code that is about to read it, before the pool starts.
 
     The maps are tabulated on the grid of photod.priors.getBayesConstants() and read back on it, so a file
-    built with another grid comes out wrong everywhere rather than obviously; a file that records the grid it
-    was built with says so here instead. An older file records nothing and is taken as it comes.
+    built with another grid comes out wrong everywhere rather than obviously; the file records the grid it
+    was built with, and says so here instead. So does a file that records no grid, or no decades to decode
+    its maps with: scripts/make_priors.py writes both.
     """
     with np.load(path) as data:
-        decades, constants = priorDecades(data), priorConstants(data)
+        missing = [name for name in ("constants", "decades") if name not in data]
+        if missing:
+            raise SystemExit(
+                f"{path} records no {' and no '.join(missing)}: rebuild the maps with "
+                "scripts/make_priors.py, which records both"
+            )
+        decades, constants = float(data["decades"]), priorConstants(data)
     wanted = getBayesConstants()
     wrong = {name: value for name, value in constants.items() if float(wanted.get(name, value)) != value}
     if wrong:
@@ -445,8 +502,13 @@ def checkPriorFile(path):
         raise SystemExit(
             f"the maps in {path} were built with {said}: rebuild them, or fit with the code they came with"
         )
-    grid = "built on the grid this code reads" if constants else "built on a grid the file does not record"
-    print(f"prior maps from {path}: {grid}, {decades:g} decades of log in a compact file")
+    # said in the log, since a run on the compact maps and one on the full ones otherwise look the same
+    dtype, shape = priorMapsHeader(path)
+    if dtype == np.uint8:
+        kind = f"compact maps, a byte of log over {decades:g} decades on every other grid point"
+    else:
+        kind = f"full-resolution {dtype} maps on {shape[2]} x {shape[3]} grid points"
+    print(f"prior maps from {path}: built on the grid this code reads; {kind}, for {shape[0]} sky pixels")
 
 
 def unpackPriors(path):
@@ -464,6 +526,21 @@ def unpackPriors(path):
     writeAtomically(cache, lambda name: np.save(name, maps))
 
 
+def openResult(base, priorPath, overwrite):
+    """The result directory, made ready for the run once the prior file has been checked.
+
+    The prior file goes first because --overwrite removes the answers already there, and a file that will not
+    do ends the run: checked after them, a mistyped path or a file built on another grid costs the whole of
+    a result that nothing was going to replace. For the same reason the maps are unpacked before a result
+    is removed; otherwise that waits until the resume has been checked against it.
+    """
+    checkPriorFile(priorPath)
+    if overwrite and base.exists():
+        unpackPriors(priorPath)
+        shutil.rmtree(base)
+    base.mkdir(parents=True, exist_ok=True)
+
+
 def writeAtomically(path, write, scratch=None):
     """Put a file in place in one step: written under a temporary name, then renamed.
 
@@ -475,12 +552,14 @@ def writeAtomically(path, write, scratch=None):
     The temporary name goes in scratch, which has to be on the same filesystem for the rename to stay
     atomic, and by default beside the file itself. A partition of the result is written in a directory of
     its own instead: see partialDirectory.
+
+    The writer creates the temporary file itself, so it gets the permissions of any file the user writes.
+    tempfile.mkstemp would make it readable by its owner alone, and the rename would carry that over to a
+    catalog meant to be shared.
     """
     path = Path(str(path))
-    handle, temporary = tempfile.mkstemp(
-        dir=Path(str(scratch)) if scratch else path.parent, prefix=f"{path.stem}-", suffix=path.suffix
-    )
-    os.close(handle)
+    directory = Path(str(scratch)) if scratch else path.parent
+    temporary = directory / f"{path.stem}-{uuid.uuid4().hex}{path.suffix}"
     try:
         write(temporary)
         os.replace(temporary, path)
@@ -499,25 +578,6 @@ def partialDirectory(base):
     directory = Path(str(base)) / PARTIAL
     directory.mkdir(parents=True, exist_ok=True)
     return directory
-
-
-def sweepOrphans(base):
-    """Drop what a run of an earlier version left half written inside the dataset, and say so.
-
-    Those runs wrote a partition under its temporary name beside the partition itself, so a kill between the
-    write and the rename left a Npix=<pixel>-<suffix>.parquet that the metadata step of every later run then
-    failed on, with nothing in the catalog to say which file to remove. It is reported and removed rather
-    than only reported, because the catalog is broken for as long as it is there and no version of this
-    script writes such a name any more, so nothing can be in the middle of writing one.
-
-    What this version leaves behind instead is a file in PARTIAL, which nothing reads and which the writer
-    itself removes unless the kernel takes the process without warning.
-    """
-    orphans = sorted(Path(str(base)).glob("dataset/Norder=*/Dir=*/Npix=*-*.parquet"))
-    for path in orphans:
-        print(f"removing {path}, which a killed run of an earlier version left half written")
-        path.unlink(missing_ok=True)
-    return len(orphans)
 
 
 def loadPriors(path):
@@ -540,16 +600,12 @@ def workerDevice(nDevices):
 
 
 def loadParams(setup):
-    """The fit setup, built once per worker process rather than sent to it.
-
-    The reddened locus of a wide A_r grid is a couple of gigabytes, and shipping that through the scheduler
-    to every worker costs more memory in flight than building it where it is used.
-    """
+    """The fit setup, built once per worker process from the few settings it is made of, rather than sent."""
     if setup not in PARAMS:
-        floor, useDustMap, curvePath, arMax = setup
+        floor, useDustMap, curvePath, arMax, locusPath = setup
         # the same curves the sightlines were looked up in, flat row and all, so that the index of a star
         # whose sky no 3D map covers points at that row here as well
-        PARAMS[setup] = globalParameters(floor, useDustMap, loadCurves(curvePath) or None, arMax)
+        PARAMS[setup] = globalParameters(floor, useDustMap, loadCurves(curvePath) or None, arMax, locusPath)
     return PARAMS[setup]
 
 
@@ -561,27 +617,73 @@ def separation(ra, dec, ra0, dec0):
 
 
 def fitAndWrite(
-    source, pixel, base, priorPath, curvePath, setup, batchSize, batchBytes, cone, arColumn, arScale,
+    source,
+    pixel,
+    base,
+    priorPath,
+    curvePath,
+    setup,
+    batchSize,
+    batchBytes,
+    cone,
+    arColumn,
+    arScale,
     columns,
+    keep=(),
+    savePosteriors=False,
 ):
     """Read one partition file, fit its stars and write them where the partition's HEALPix pixel belongs.
+
+    With savePosteriors the one-dimensional posteriors of its stars go beside the catalog as well
+    (writePosteriors).
 
     The task carries a path rather than a piece of a catalog. Handing the workers pieces of a catalog sends
     each of them the structure of the whole survey along with it, which on DP2 is gigabytes per worker before
     a single star is read, and the results are far larger than the stars they came from, so collecting them
     for a separate writing step holds the survey in memory as well.
     """
-    frame = pq.read_table(source, columns=columns).to_pandas()
-    stars = prepareStars(frame, loadCurves(curvePath), arColumn, arScale)
-    del frame
+    table = pq.read_table(source, columns=columns)
+    stars = prepareStars(table.to_pandas(), loadCurves(curvePath), arColumn, arScale)
+    # of the table only the columns written beside the answers are wanted from here on, and none of it when
+    # they are not written, so the rest is let go before the fit rather than held through it
+    table = table.select(list(keep)) if keep else None
     if cone is not None and len(stars):
         ra, dec, radius = cone
         stars = stars[separation(stars["ra"].to_numpy(), stars["dec"].to_numpy(), ra, dec) <= radius]
-    estimates = fitPartition(stars, priorPath, setup, batchSize, batchBytes)
+    posteriors = [] if savePosteriors else None
+    estimates = fitPartition(stars, priorPath, setup, batchSize, batchBytes, posteriors)
     if not len(estimates):
         return 0
+    if keep:
+        estimates = withInputColumns(estimates, table, source)
+    if posteriors:
+        writePosteriors(base, pixel, posteriors)
     writePartition(base, pixel, estimates)
     return len(estimates)
+
+
+def posteriorFile(base, pixel):
+    """Where one HEALPix pixel's posteriors go: beside the catalog, so that it still reads as a catalog."""
+    return Path(base) / "posteriors" / f"Norder={pixel.order}" / f"Npix={pixel.pixel}.npz"
+
+
+def writePosteriors(base, pixel, posteriors):
+    """The one-dimensional posteriors of a partition's fitted stars, as one npz file.
+
+    It holds objectId, and per posterior <name> (the names of the estimate columns: tLoc, FeH, Ar, Mr, and Qr,
+    which is r - DM) an array of one row per star, normalised to a sum of one over its grid, the grid in
+    <name>_grid. Stars with no prior map were never fitted and have no row.
+    """
+    ids = np.concatenate([objectIds for objectIds, _, _ in posteriors])
+    grids = posteriors[0][2]
+    arrays = {"objectId": ids}
+    for name, grid in grids.items():
+        arrays[name] = np.concatenate([marginals[name] for _, marginals, _ in posteriors]).astype(np.float32)
+        arrays[f"{name}_grid"] = np.asarray(grid, dtype=np.float32)
+    path = posteriorFile(base, pixel)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    writeAtomically(path, lambda name: np.savez_compressed(name, **arrays), scratch=partialDirectory(base))
+    return path
 
 
 def writePartition(base, pixel, estimates):
@@ -617,20 +719,22 @@ def withSpatialIndex(estimates):
     return out.reset_index(drop=True)
 
 
-def fitPartition(partition, priorPath, setup, batchSize, batchBytes=None):
+def fitPartition(partition, priorPath, setup, batchSize, batchBytes=None, posteriors=None):
     """One partition of stars, each group of them fitted with the prior maps of the sky pixel it lies in.
 
     Looking the sightline up beats joining against a catalog of maps: a join is between two pixel trees of
     different depth and quietly keeps only one of the star partitions that share a map.
 
     A star whose sky pixel has no map at all keeps its row, empty and flagged. The maps are built for a
-    footprint, and a footprint never lines up exactly with the survey that produced the stars: the DP2 maps
-    that ship here are missing three of the pixels their own dust file covers. Dropping those stars leaves a
-    catalog that holds fewer stars than the selection it came from, and such a catalog cannot count stars,
-    which is most of what these catalogs are for. The rows come back in no particular order.
+    footprint, and a footprint never lines up exactly with the survey that produced the stars. Dropping those
+    stars leaves a catalog that holds fewer stars than the selection it came from, and such a catalog cannot
+    count stars, which is most of what these catalogs are for. The rows come back in no particular order.
 
     batchBytes bounds the memory of one batch, and so of one worker at a time: a run of several workers asks
     for that much again for each of them.
+
+    A list given as posteriors gets, for each group of stars fitted, their object ids, their one-dimensional
+    posteriors and the grids those are on (BayesResults.marginals and marginalGrids).
     """
     empty = npd.NestedFrame(getEstimatesMeta(computeMrTrue=True).reset_index(drop=True))
     if not len(partition):
@@ -649,20 +753,38 @@ def fitPartition(partition, priorPath, setup, batchSize, batchBytes=None):
             priors["kde"][value], priors["rmag"], priors["xGrid"], priors["yGrid"], globalParams
         )
         with jax.default_device(device):
-            estimates, _ = makeBayesEstimates3d(
+            # asked for only when they are kept, so that a run without them calls the fit as it always has
+            marginals = {} if posteriors is None else {"returnMarginals": True}
+            estimates, results = makeBayesEstimates3d(
                 stars,
                 jax.numpy.array(list(grid.values())),
                 globalParams,
                 batchSize=batchSize,
                 batchBytes=batchBytes,
+                **marginals,
             )
         pieces.append(estimates)
+        if posteriors is not None and results.marginals:
+            posteriors.append((stars["objectId"].to_numpy(), results.marginals, results.marginalGrids))
     if not pieces:
         return empty
     return npd.NestedFrame(pd.concat(pieces, ignore_index=True))
 
 
-def startWorker(base, priorPath, curvePath, setup, batchSize, batchBytes, cone, arColumn, arScale, columns):
+def startWorker(
+    base,
+    priorPath,
+    curvePath,
+    setup,
+    batchSize,
+    batchBytes,
+    cone,
+    arColumn,
+    arScale,
+    columns,
+    keep=(),
+    savePosteriors=False,
+):
     """What every partition of this run needs, held once per worker process."""
     WORK.update(
         base=base,
@@ -675,6 +797,8 @@ def startWorker(base, priorPath, curvePath, setup, batchSize, batchBytes, cone, 
         arColumn=arColumn,
         arScale=arScale,
         columns=columns,
+        keep=keep,
+        savePosteriors=savePosteriors,
     )
 
 
@@ -694,6 +818,8 @@ def runPartition(source):
         WORK["arColumn"],
         WORK["arScale"],
         WORK["columns"],
+        WORK["keep"],
+        WORK.get("savePosteriors", False),
     )
 
 
@@ -763,10 +889,20 @@ def runConfiguration(args):
         "dustCurves": str(args.dust_curves) if not args.no_dust_map else "",
         "cone": [float(x) for x in args.cone] if args.cone else None,
     }
+    # The default locus goes by its absence rather than by a path, which would change with the place the
+    # repository is kept, and is what every run made before this option existed fitted.
+    locus = getattr(args, "locus", RUN_LOCUS_FILE)
+    if Path(locus).resolve() != Path(RUN_LOCUS_FILE).resolve():
+        configuration["locus"] = str(locus)
     # an unscaled column is what every run made before this option existed, so the default stays out of the
     # record and a catalog fitted then still resumes; a scaled one is written down and cannot be mixed with it
     if not args.no_dust_map and float(args.ar_scale) != 1.0:
         configuration["arScale"] = float(args.ar_scale)
+    # The catalog's own columns change what a partition holds rather than any answer, but partitions that
+    # hold different columns do not read back as one catalog. Left out of the record when they are not
+    # written, which is how every run made before they were was written, so that such a run still resumes.
+    if not args.no_input_columns:
+        configuration["inputColumns"] = True
     return configuration
 
 
@@ -778,7 +914,7 @@ def recordConfiguration(base, configuration):
     nothing about itself and is taken as it comes, which is the one case where there is nothing to compare.
 
     What is protected is the answers, so a directory that holds none takes the settings it is given. A run
-    that stopped before its first partition, on a prior file it could not read or a catalog column it could
+    that stopped before its first partition, on prior maps it could not unpack or a catalog column it could
     not find, recorded itself all the same, and the corrected command would otherwise be refused by the
     empty directory the first one left.
     """
@@ -786,11 +922,22 @@ def recordConfiguration(base, configuration):
     answers = any(Path(str(base)).glob("dataset/Norder=*/Dir=*/Npix=*.parquet"))
     if path.exists() and answers:
         found = json.loads(path.read_text())
+        # both ways round: a setting that was recorded and is no longer asked for differs as much as one that
+        # is asked for and was never recorded
         differs = {
-            name: (found.get(name), value)
-            for name, value in configuration.items()
-            if found.get(name) != value
+            name: (found.get(name), configuration.get(name))
+            for name in sorted(found.keys() | configuration.keys())
+            if found.get(name) != configuration.get(name)
         }
+        if set(differs) == {"inputColumns"}:
+            # the one difference that changes no answer, only what a partition holds beside it, and the option
+            # that made it is what mends it, not a fit of the whole catalog again
+            written = "with" if found.get("inputColumns") else "without"
+            option = "without" if found.get("inputColumns") else "with"
+            raise SystemExit(
+                f"{base} was written {written} the catalog's own columns beside the answers, and nothing "
+                f"else differs: resume it {option} --no-input-columns"
+            )
         if differs:
             said = ", ".join(f"{name} {was!r} rather than {now!r}" for name, (was, now) in differs.items())
             raise SystemExit(
@@ -804,21 +951,13 @@ def recordConfiguration(base, configuration):
 
 
 def poolOptions(chunk):
-    """How the pool bounds the memory of a survey-wide run, as far as this interpreter allows.
+    """How the pool bounds the memory of a survey-wide run.
 
     A worker is replaced every chunk partitions, which the pool only does with processes it starts itself
-    rather than forks. ProcessPoolExecutor learned to do it in Python 3.11 and this package supports 3.10,
-    where the argument is not merely ignored but a TypeError as the pool is built.
+    rather than forks.
     """
     options = {"mp_context": mp.get_context("spawn")}
     if chunk <= 0:
-        return options
-    if not WORKERS_REPLACED:
-        print(
-            "this Python cannot replace a worker of the pool (3.11 and up can), so the workers live for the "
-            "whole run and their memory grows with it: split a survey-wide run by --cone if it runs out",
-            flush=True,
-        )
         return options
     return options | {"max_tasks_per_child": chunk}
 
@@ -969,13 +1108,18 @@ def main():
     ap.add_argument("--catalog", required=True, help="DP2 object collection (HATS)")
     ap.add_argument(
         "--priors",
-        default=str(PRIOR_FILE),
-        help="TRILEGAL prior maps; the ones the DP2 footprint was fitted with come with the repository",
+        required=True,
+        help="TRILEGAL prior maps, as scripts/make_priors.py writes them (too large for the repository)",
     )
     ap.add_argument("--out", required=True, help="directory for the result catalog")
     ap.add_argument("--name", default="dp2_photod")
     ap.add_argument("--cone", nargs=3, type=float, metavar=("RA", "DEC", "RADIUS_DEG"))
     ap.add_argument("--floor", type=float, default=0.03, help="colour-error floor in magnitudes")
+    ap.add_argument(
+        "--locus",
+        default=str(RUN_LOCUS_FILE),
+        help="the locus to fit, which must be the one the prior maps were built on",
+    )
     ap.add_argument(
         "--ar-column",
         default="Ar",
@@ -1042,8 +1186,22 @@ def main():
     ap.add_argument(
         "--batch-bytes",
         type=int,
-        default=2 << 30,
-        help="memory one batch of the fit may take, per worker: a pool of several asks for that much each",
+        default=16 << 30,
+        help="memory one batch of the fit may take, per worker, as a bound: a batch holds well under half of "
+        "it, so two or three workers share an 80 GB GPU at the default. Give less on a smaller or shared GPU",
+    )
+    ap.add_argument(
+        "--no-input-columns",
+        action="store_true",
+        help="write the estimates alone, without the catalog's own columns beside them, which is how a "
+        "result written before those were kept was written, and how it is resumed",
+    )
+    ap.add_argument(
+        "--save-posteriors",
+        action="store_true",
+        help="also write each star's one-dimensional posteriors (tLoc, FeH, Ar, Mr and Qr = r - DM) to "
+        "<out>/<name>/posteriors, one npz per partition, about 26 kB a star: for a cone or a small "
+        "catalog, to look at stars closely",
     )
     args = ap.parse_args()
     shard = parseShard(args.shard)
@@ -1063,15 +1221,18 @@ def main():
         if args.cone
         else None
     )
-    columns = inputColumns(catalogColumns(args.catalog), arColumn)
-    objects = lsdb.open_catalog(args.catalog, columns=columns, search_filter=search)
+    available = catalogColumns(args.catalog)
+    columns = inputColumns(available, arColumn)
+    keep = [] if args.no_input_columns else keptColumns(available, columns)
+    read = columns + [c for c in keep if c not in columns]
+    objects = lsdb.open_catalog(args.catalog, columns=read, search_filter=search)
     everything = [(pixel, str(path)) for pixel, path in partitionFiles(objects)]
     sources = everything[shard[0] :: shard[1]] if shard else everything
     if shard:
         print(f"shard {shard[0]} of {shard[1]}: {len(sources)} of {len(everything)} partitions")
     print(f"reading {'prepared colours' if 'ug' in columns else 'PSF fluxes'} from {args.catalog}")
     cone = tuple(args.cone) if args.cone else None
-    setup = (args.floor, not args.no_dust_map, curvePath, args.ar_max)
+    setup = (args.floor, not args.no_dust_map, curvePath, args.ar_max, str(args.locus))
     if curvePath:
         curves = readCurves(curvePath)
         measured = curves.get("total")
@@ -1088,14 +1249,10 @@ def main():
         )
 
     base = Path(args.out) / args.name
-    if base.exists() and args.overwrite:
-        shutil.rmtree(base)
-    base.mkdir(parents=True, exist_ok=True)
+    openResult(base, args.priors, args.overwrite)
     recordConfiguration(base, configuration)
     if shard:
         startShard(base, shard)
-    sweepOrphans(base)
-    checkPriorFile(args.priors)
     unpackPriors(args.priors)
 
     todo, total = partitionsToFit(base, sources)
@@ -1116,7 +1273,9 @@ def main():
         cone,
         arColumn,
         arScale,
-        columns,
+        read,
+        keep,
+        args.save_posteriors,
     )
     fitted, failed = fitPartitions(todo, args.workers, args.chunk, initargs)
     total += fitted

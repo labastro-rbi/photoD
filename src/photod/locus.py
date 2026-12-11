@@ -12,11 +12,11 @@ DEFAULT_LOCUS_FILE = Path(__file__).resolve().parents[2] / "data" / "MSandRGBcol
 # the SDSS locus with DSED giants, calibrated to LSST and parametrised in tLoc, so it is read without
 # the Stripe 82 fixes that DEFAULT_LOCUS_FILE above needs. Naming it once keeps the run, the priors and
 # the tests on the same table: they have to agree, because the maps are indexed by its tLoc.
-RUN_LOCUS_FILE = DEFAULT_LOCUS_FILE.parent / "LSSTlocus_10Gyr_fix.txt"
+RUN_LOCUS_FILE = DEFAULT_LOCUS_FILE.parent / "LSSTlocus_10Gyr_fix2.txt"
 
-# For LSSTlocus_10Gyr_fix.txt: which TRILEGAL evolutionary labels (0 PMS, 1 MS, 2 SGB, 3 RGB, 4-6 CHeB,
-# 7 EAGB, 8 TPAGB, 9 PAGB/WD) belong to each monotonic segment of Mr(tLoc) below the turn-off, per [Fe/H] row.
-# Segments are numbered from the smallest tLoc.
+# For LSSTlocus_10Gyr_fix2.txt: which TRILEGAL evolutionary labels (0 PMS, 1 MS, 2 SGB, 3 RGB, 4-6 CHeB,
+# 7 EAGB, 8 TPAGB, 9 PAGB/WD) belong to each monotonic segment of Mr(tLoc) at the turn-off and brighter
+# (tLoc <= 4), per [Fe/H] row. Segments are numbered from the smallest tLoc.
 _ALL_LABELS = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
 _EVOLVED = {3, 4, 5, 6, 7, 9}
 SEGMENT_LABEL_MAP = {
@@ -45,7 +45,7 @@ def LSSTsimsLocus(fixForStripe82=False, datafile=None, colnames=("Mr", "FeH", "u
     fixForStripe82 : bool
         Apply the empirical u-g and i-z corrections that bring the SDSS-based locus MSandRGBcolors_v1.3 into
         agreement with the SDSS Stripe 82 standard-star catalog (v4.2). Only meant for that locus: loci
-        calibrated to LSST, such as LSSTlocus_10Gyr_fix.txt, must be read without it.
+        calibrated to LSST, such as LSSTlocus_10Gyr_fix2.txt, must be read without it.
     datafile : str or Path, optional
         Locus table; by default data/MSandRGBcolors_v1.3.txt of this repository.
     colnames : sequence of str
@@ -83,18 +83,13 @@ def subsampleLocusData(locusData, kMr, kFeH, xLabel="FeH", yLabel="Mr", verbose=
     rows = (feHrows[:, None] * nMr + mrRows[None, :]).ravel()
     if verbose:
         print(
-            f"subsampled locus grid from {nFeH} x {nMr} to {feHrows.size} x {mrRows.size} "
-            f"([Fe/H] x {yLabel})"
+            f"subsampled locus grid from {nFeH} x {nMr} to {feHrows.size} x {mrRows.size} ([Fe/H] x {yLabel})"
         )
     return locusData[rows]
 
 
-def get3DmodelList(locusData, fitColors, agressive=False, DSED=False, xLabel="FeH", yLabel="Mr", ArFixed=0.2):
-    """3D color models for the standard A_r grids ("ArSmall", "ArMedium", "ArLarge" and "ArFixed").
-
-    DSED is kept so that older calls still work; it is not needed any more because the colors are reddened by
-    name for any column order of the locus table.
-    """
+def getArGridList(agressive=False, ArFixed=0.2):
+    """The standard A_r grids, for GlobalParams.ArGridRange "Small", "Medium", "Large" and "Fixed"."""
     if agressive:
         grids = {
             "ArSmall": np.linspace(0, 0.5, 101),
@@ -108,6 +103,17 @@ def get3DmodelList(locusData, fitColors, agressive=False, DSED=False, xLabel="Fe
             "ArLarge": np.linspace(0, 2.5, 126),
         }
     grids["ArFixed"] = np.array([ArFixed])
+    return grids
+
+
+def get3DmodelList(locusData, fitColors, agressive=False, DSED=False, xLabel="FeH", yLabel="Mr", ArFixed=0.2):
+    """The A_r grids of getArGridList and, for each, the locus with the fitted colors reddened over it.
+
+    GlobalParams does not need these models any more, and on the DP2 locus they take gigabytes; they are kept
+    for code that uses them. DSED is kept so that older calls still work; it is not needed because the colors
+    are reddened by name for any column order of the locus table.
+    """
+    grids = getArGridList(agressive, ArFixed)
     models = make3DlocusList(locusData, fitColors, list(grids.values()), xLabel=xLabel, yLabel=yLabel)
     return grids, dict(zip(grids, models, strict=True))
 
@@ -210,16 +216,17 @@ def splitMonotonicSegments(tLocVals, MrTrueVals, minSegmentLen=4):
 
 
 def buildSegmentData(globalParams, segmentLabelMap=None, turnoffTLoc=4.0):
-    """Per [Fe/H] row: Mr range and interpolation table of each monotonic segment of Mr(tLoc) below the
-    turn-off, and which TRILEGAL labels may be placed on it. Computed once and passed to assignTLocPartition.
+    """Per [Fe/H] row: Mr range and interpolation table of each monotonic segment of Mr(tLoc) at the turn-off
+    and brighter (tLoc <= turnoffTLoc), and which TRILEGAL labels may be placed on it. Computed once and
+    passed to assignTLocPartition.
     """
     segmentLabelMap = SEGMENT_LABEL_MAP if segmentLabelMap is None else segmentLabelMap
     tLoc1d = globalParams.Mr1d
-    below = tLoc1d <= turnoffTLoc
+    bright = tLoc1d <= turnoffTLoc
     segmentData = {}
     for i, feh in enumerate(globalParams.FeH1d):
-        MrRow = np.asarray(globalParams.MrTrueTable[i])[below]
-        segments = splitMonotonicSegments(tLoc1d[below], MrRow)
+        MrRow = np.asarray(globalParams.MrTrueTable[i])[bright]
+        segments = splitMonotonicSegments(tLoc1d[bright], MrRow)
         labels = segmentLabelMap.get(round(float(feh), 1), {})
         ranges = np.zeros((len(segments), 2))
         labelToSeg = np.zeros((10, len(segments)), dtype=bool)
@@ -227,7 +234,7 @@ def buildSegmentData(globalParams, segmentLabelMap=None, turnoffTLoc=4.0):
         for k, (s, e) in enumerate(segments):
             order = np.argsort(MrRow[s : e + 1])
             interpMr.append(MrRow[s : e + 1][order])
-            interpTLoc.append(tLoc1d[below][s : e + 1][order])
+            interpTLoc.append(tLoc1d[bright][s : e + 1][order])
             ranges[k] = interpMr[-1][0], interpMr[-1][-1]
             labelToSeg[list(labels.get(k, ())), k] = True
         segmentData[i] = {
@@ -251,9 +258,9 @@ def assignTLocPartition(
 ):
     """tLoc for each star of a TRILEGAL catalog (partition), from its Mr, [Fe/H] and evolutionary label.
 
-    Above the turn-off tLoc equals Mr. Below it, Mr(tLoc) is not monotonic; a star is placed on the segment
-    whose Mr range contains its Mr, and if several do, on the one that matches its label. Stars that cannot be
-    placed get NaN. The input is not modified.
+    Fainter than the turn-off (Mr > turnoffTLoc) tLoc equals Mr. At the turn-off and brighter, Mr(tLoc) is
+    not monotonic; a star is placed on the segment whose Mr range contains its Mr, and if several do, on the
+    one that matches its label. Stars that cannot be placed get NaN. The input is not modified.
     """
     starFeH = df[starFeHCol].to_numpy()
     starMr = df[starMrCol].to_numpy()
@@ -262,10 +269,10 @@ def assignTLocPartition(
 
     idx = np.clip(np.searchsorted(FeH1d, starFeH), 1, len(FeH1d) - 1)
     nearestFeH = np.where(np.abs(starFeH - FeH1d[idx - 1]) <= np.abs(starFeH - FeH1d[idx]), idx - 1, idx)
-    below = starMr <= turnoffTLoc
-    for i in np.unique(nearestFeH[below]):
+    bright = starMr <= turnoffTLoc
+    for i in np.unique(nearestFeH[bright]):
         data = segmentData[i]
-        stars = np.where(below & (nearestFeH == i))[0]
+        stars = np.where(bright & (nearestFeH == i))[0]
         if data["ranges"].size == 0:
             continue
         mr = starMr[stars]
