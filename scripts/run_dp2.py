@@ -362,9 +362,7 @@ def healpixOrder(nside):
 def globalParameters(floor, useDustMap, curves=None, arMax=5.0, locusPath=RUN_LOCUS_FILE):
     """The fit setup: the locus on the tLoc grid, the colour-error floor, the A_r prior.
 
-    The locus is --locus, RUN_LOCUS_FILE unless a run names another, read without the two corrections
-    scripts/make_locus.py measures on DP2: both were fitted to the output of this fit and then written into
-    the locus it is measured against, so read that script before applying them again.
+    The locus is --locus, RUN_LOCUS_FILE unless a run names another.
 
     The A_r grid has to reach the extinction of the field: the standard "ArLarge" grid stops at 2.5 mag, and a
     star whose A_r is above the top of the grid has it pinned there, which throws its distance out with it.
@@ -1111,7 +1109,7 @@ def main():
     ap.add_argument(
         "--priors",
         required=True,
-        help="TRILEGAL prior maps, as scripts/make_priors.py writes them; too large to come with the repository",
+        help="TRILEGAL prior maps, as scripts/make_priors.py writes them (too large for the repository)",
     )
     ap.add_argument("--out", required=True, help="directory for the result catalog")
     ap.add_argument("--name", default="dp2_photod")

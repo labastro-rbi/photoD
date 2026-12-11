@@ -12,9 +12,9 @@ DEFAULT_LOCUS_FILE = Path(__file__).resolve().parents[2] / "data" / "MSandRGBcol
 # the SDSS locus with DSED giants, calibrated to LSST and parametrised in tLoc, so it is read without
 # the Stripe 82 fixes that DEFAULT_LOCUS_FILE above needs. Naming it once keeps the run, the priors and
 # the tests on the same table: they have to agree, because the maps are indexed by its tLoc.
-RUN_LOCUS_FILE = DEFAULT_LOCUS_FILE.parent / "LSSTlocus_10Gyr_fix.txt"
+RUN_LOCUS_FILE = DEFAULT_LOCUS_FILE.parent / "LSSTlocus_10Gyr_fix2.txt"
 
-# For LSSTlocus_10Gyr_fix.txt: which TRILEGAL evolutionary labels (0 PMS, 1 MS, 2 SGB, 3 RGB, 4-6 CHeB,
+# For LSSTlocus_10Gyr_fix2.txt: which TRILEGAL evolutionary labels (0 PMS, 1 MS, 2 SGB, 3 RGB, 4-6 CHeB,
 # 7 EAGB, 8 TPAGB, 9 PAGB/WD) belong to each monotonic segment of Mr(tLoc) at the turn-off and brighter
 # (tLoc <= 4), per [Fe/H] row. Segments are numbered from the smallest tLoc.
 _ALL_LABELS = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
@@ -45,7 +45,7 @@ def LSSTsimsLocus(fixForStripe82=False, datafile=None, colnames=("Mr", "FeH", "u
     fixForStripe82 : bool
         Apply the empirical u-g and i-z corrections that bring the SDSS-based locus MSandRGBcolors_v1.3 into
         agreement with the SDSS Stripe 82 standard-star catalog (v4.2). Only meant for that locus: loci
-        calibrated to LSST, such as LSSTlocus_10Gyr_fix.txt, must be read without it.
+        calibrated to LSST, such as LSSTlocus_10Gyr_fix2.txt, must be read without it.
     datafile : str or Path, optional
         Locus table; by default data/MSandRGBcolors_v1.3.txt of this repository.
     colnames : sequence of str
@@ -83,8 +83,7 @@ def subsampleLocusData(locusData, kMr, kFeH, xLabel="FeH", yLabel="Mr", verbose=
     rows = (feHrows[:, None] * nMr + mrRows[None, :]).ravel()
     if verbose:
         print(
-            f"subsampled locus grid from {nFeH} x {nMr} to {feHrows.size} x {mrRows.size} "
-            f"([Fe/H] x {yLabel})"
+            f"subsampled locus grid from {nFeH} x {nMr} to {feHrows.size} x {mrRows.size} ([Fe/H] x {yLabel})"
         )
     return locusData[rows]
 
